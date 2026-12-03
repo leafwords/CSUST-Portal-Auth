@@ -43,6 +43,7 @@ student001
 - 自动包含 Portal 地址、登录路径、网关 IP、网关名称和 JS 版本
 - 断线自动认证，失败自动退避重试
 - WAN 重新上线后自动重启认证服务
+- 设备未同步时间触发 TLS 证书校验失败（curl 60）时，自动使用 --insecure 兜底重试
 
 ## 构建
 
@@ -69,13 +70,13 @@ make package/luci-app-campus-portal/compile V=s
 OpenWrt 25.12 及以上：
 
 ```sh
-apk add --allow-untrusted ./luci-app-campus-portal-1.2.0-r1.apk
+apk add --allow-untrusted ./luci-app-campus-portal-1.2.1-r1.apk
 ```
 
 OpenWrt 24.10 及以下：
 
 ```sh
-opkg install --force-signature ./luci-app-campus-portal_1.2.0-r1_all.ipk
+opkg install --force-signature ./luci-app-campus-portal_1.2.1-r1_all.ipk
 ```
 
 安装后启用服务：

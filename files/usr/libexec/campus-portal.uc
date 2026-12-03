@@ -321,9 +321,11 @@ function curl_add_resolve(argv, wan, url) {
 	push(argv, `${host}:${port}:${wan.portal_ip}`);
 }
 
-function curl_get(cfg, wan, url, pairs) {
+function build_curl_get_argv(cfg, wan, url, pairs, insecure) {
 	let argv = curl_base(cfg, wan);
 	curl_add_resolve(argv, wan, url);
+	if (insecure)
+		push(argv, "--insecure");
 	push(argv, "--get");
 
 	for (let index = 0; index < length(pairs); index++) {
@@ -332,7 +334,17 @@ function curl_get(cfg, wan, url, pairs) {
 	}
 
 	push(argv, url);
-	return run_capture(argv);
+	return argv;
+}
+
+function curl_get(cfg, wan, url, pairs) {
+	let result = run_capture(build_curl_get_argv(cfg, wan, url, pairs, false));
+	if (result.code == 60) {
+		log_message("warn", "TLS 证书校验失败 (curl 60，可能因设备尚未同步时间)，自动使用 --insecure 重试");
+		return run_capture(build_curl_get_argv(cfg, wan, url, pairs, true));
+	}
+
+	return result;
 }
 
 function parse_jsonp(text) {
