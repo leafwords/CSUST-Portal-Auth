@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-campus-portal
-PKG_VERSION:=1.2.1
+PKG_VERSION:=1.3.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -20,7 +20,7 @@ endef
 
 define Package/luci-app-campus-portal/description
  Lightweight ePortal campus network auto-login service with automatic WAN IP,
- WAN MAC detection and a LuCI configuration page.
+ WAN MAC detection, fast ICMP keepalive, in-place DHCP recovery, and a LuCI page.
 endef
 
 define Package/luci-app-campus-portal/conffiles

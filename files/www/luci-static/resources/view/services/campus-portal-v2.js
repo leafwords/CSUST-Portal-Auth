@@ -22,6 +22,15 @@ function serviceRunning(serviceList) {
 	return false;
 }
 
+function formatTs(ts) {
+	if (!ts)
+		return '';
+	var d = new Date(ts * 1000);
+	var pad = function(n) { return (n < 10 ? '0' : '') + n; };
+	return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) +
+		' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+}
+
 function describeStatus(raw, running) {
 	if (!raw)
 		return {
@@ -47,6 +56,16 @@ function describeStatus(raw, running) {
 			details.push('MAC ' + status.mac);
 		if (status.portal_ip)
 			details.push('Portal ' + status.portal_ip);
+		if (status.probe_host)
+			details.push('探测 ' + status.probe_host);
+		if (status.last_recovery) {
+			var recText = '最近自愈 ' + formatTs(status.last_recovery);
+			if (status.recovery_mode)
+				recText += ' [' + status.recovery_mode + ']';
+			if (status.recovery_ms != null)
+				recText += ' ' + status.recovery_ms + 'ms';
+			details.push(recText);
+		}
 
 		return {
 			level: status.state === 'online' ? 'success' :
@@ -90,8 +109,8 @@ return view.extend({
 			}, [ '正在读取...' ])
 		]);
 		var map = new form.Map('campus_portal', '校园网 Portal 认证',
-			'认证逻辑已按当前校园网网关固定配置。登录前会重新读取 WAN IPv4、WAN MAC 和 Portal IP。');
-		var section = map.section(form.NamedSection, 'main', 'service', '认证设置');
+			'支持秒级公网 ICMP 保活与 <3s 原地广播 DHCP 绑定自愈；认证前自动读取 WAN IPv4、WAN MAC 与 Portal IP。');
+		var section = map.section(form.NamedSection, 'main', 'service', '认证与保活设置');
 		var option;
 
 		section.anonymous = true;
@@ -115,11 +134,42 @@ return view.extend({
 		option.password = true;
 		option.rmempty = false;
 
-		option = section.option(form.Value, 'interval', '在线检查间隔');
-		option.datatype = 'range(10,3600)';
-		option.default = '30';
+		option = section.option(form.Flag, 'probe_enabled', '启用快速公网保活');
+		option.default = option.enabled;
 		option.rmempty = false;
-		option.description = '单位为秒。认证失败时服务会自动退避重试。';
+		option.description = '绑定 WAN 口低频高频率发送轻量 ICMP 探针，不给认证服务器造成压力即可秒级发现掉线或链路假死。';
+
+		option = section.option(form.Value, 'probe_host', '公网探测目标');
+		option.default = '223.5.5.5';
+		option.placeholder = '223.5.5.5';
+		option.datatype = 'or(ip4addr,hostname)';
+		option.depends('probe_enabled', '1');
+		option.description = '默认 223.5.5.5，可自定义其他公网 IPv4 或域名。';
+
+		option = section.option(form.Value, 'probe_interval', '快速探测间隔（秒）');
+		option.datatype = 'range(2,300)';
+		option.default = '5';
+		option.rmempty = false;
+		option.depends('probe_enabled', '1');
+		option.description = '推荐 5 秒。连续 2 次探测失败时立即转入认证/链路自愈判定。';
+
+		option = section.option(form.Value, 'interval', 'Portal 例行检查间隔（秒）');
+		option.datatype = 'range(10,3600)';
+		option.default = '180';
+		option.rmempty = false;
+		option.description = '定期校验校园网认证在线状态；开启快速公网保活时推荐 180 秒。';
+
+		option = section.option(form.Flag, 'wan_recovery', 'WAN 绑定丢失快速自愈');
+		option.default = option.enabled;
+		option.rmempty = false;
+		option.description = '当公网目标与认证服务器同时不可达时（如交换机 DHCP 绑定丢失），优先原地刷新 ARP 并广播 DHCP（不中断 SQM/防火墙，<3s 恢复）并立即重新认证；若 IP 变更或仍失败则兜底重载 WAN。';
+
+		option = section.option(form.Value, 'recovery_cooldown', '自愈失败基础冷却（秒）');
+		option.datatype = 'range(10,3600)';
+		option.default = '60';
+		option.rmempty = false;
+		option.depends('wan_recovery', '1');
+		option.description = '自愈首次触发立即执行；若仍断网则按 1x/2x/5x/10x 指数退避（封顶 600 秒），恢复上线后自动清零。';
 
 		updateStatus(data[2], running);
 		poll.add(function() {
