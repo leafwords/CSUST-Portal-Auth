@@ -1,16 +1,20 @@
 {
 	"luci-app-campus-portal": {
-		"description": "Grant access to the Campus Portal configuration and status",
+		"description": "Grant access to the Campus Portal configuration, status, and control actions",
 		"read": {
 			"file": {
 				"/tmp/campus-portal.status": [ "read" ]
 			},
 			"ubus": {
-				"rc": [ "list" ]
+				"rc": [ "list" ],
+				"campus_portal": [ "status" ]
 			},
 			"uci": [ "campus_portal" ]
 		},
 		"write": {
+			"ubus": {
+				"campus_portal": [ "logout", "relogin", "login" ]
+			},
 			"uci": [ "campus_portal" ]
 		}
 	}

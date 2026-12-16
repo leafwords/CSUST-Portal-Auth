@@ -33,6 +33,9 @@ service_triggers() {
 
 extra_command "probe" "Probe the campus portal without logging in"
 extra_command "once" "Run one authentication attempt"
+extra_command "login" "Resume auto-login and authenticate now"
+extra_command "logout" "Logout from campus portal and pause auto-login"
+extra_command "relogin" "Logout current session and re-authenticate with configured account"
 
 probe() {
 	/usr/bin/ucode "$PROG" probe
@@ -40,4 +43,16 @@ probe() {
 
 once() {
 	/usr/bin/ucode "$PROG" once
+}
+
+login() {
+	/usr/bin/ucode "$PROG" login
+}
+
+logout() {
+	/usr/bin/ucode "$PROG" logout
+}
+
+relogin() {
+	/usr/bin/ucode "$PROG" relogin
 }

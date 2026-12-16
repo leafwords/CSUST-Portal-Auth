@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-campus-portal
-PKG_VERSION:=1.3.0
+PKG_VERSION:=1.4.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=MIT
@@ -39,12 +39,23 @@ define Package/luci-app-campus-portal/install
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/95-campus-portal $(1)/etc/hotplug.d/iface/95-campus-portal
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/usr/libexec/campus-portal.uc $(1)/usr/libexec/campus-portal.uc
+	$(INSTALL_DIR) $(1)/usr/libexec/rpcd
+	$(INSTALL_BIN) ./files/usr/libexec/rpcd/campus_portal $(1)/usr/libexec/rpcd/campus_portal
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-campus-portal.json $(1)/usr/share/luci/menu.d/luci-app-campus-portal.json
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/luci-app-campus-portal.json $(1)/usr/share/rpcd/acl.d/luci-app-campus-portal.json
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view/services
-	$(INSTALL_DATA) ./files/www/luci-static/resources/view/services/campus-portal-v2.js $(1)/www/luci-static/resources/view/services/campus-portal-v2.js
+	$(INSTALL_DATA) ./files/www/luci-static/resources/view/services/campus-portal-v3.js $(1)/www/luci-static/resources/view/services/campus-portal-v3.js
+endef
+
+define Package/luci-app-campus-portal/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+}
+exit 0
 endef
 
 $(eval $(call BuildPackage,luci-app-campus-portal))

@@ -1,16 +1,35 @@
 'use strict';
-// Cache-busted view path for the simplified CSUT portal configuration.
+// Cache-busted view path for the CSUST portal configuration and session controls.
 'require view';
 'require form';
 'require uci';
 'require fs';
 'require poll';
 'require rpc';
+'require ui';
 
 var callServiceList = rpc.declare({
 	object: 'rc',
 	method: 'list',
 	params: [ 'name' ],
+	expect: { '': {} }
+});
+
+var callPortalLogout = rpc.declare({
+	object: 'campus_portal',
+	method: 'logout',
+	expect: { '': {} }
+});
+
+var callPortalRelogin = rpc.declare({
+	object: 'campus_portal',
+	method: 'relogin',
+	expect: { '': {} }
+});
+
+var callPortalLogin = rpc.declare({
+	object: 'campus_portal',
+	method: 'login',
 	expect: { '': {} }
 });
 
@@ -46,10 +65,13 @@ function describeStatus(raw, running) {
 			authenticating: '正在认证',
 			error: '错误'
 		};
+		var cfgUser = status.configured_username || status.username || '';
 		var details = [];
 
-		if (status.username)
-			details.push('账号 ' + status.username);
+		if (status.active_uid)
+			details.push('在线账号 ' + status.active_uid);
+		if (cfgUser && (!status.active_uid || status.account_mismatch))
+			details.push('配置账号 ' + cfgUser);
 		if (status.ip)
 			details.push('IP ' + status.ip);
 		if (status.mac)
@@ -58,6 +80,13 @@ function describeStatus(raw, running) {
 			details.push('Portal ' + status.portal_ip);
 		if (status.probe_host)
 			details.push('探测 ' + status.probe_host);
+		if (status.last_auth_code)
+			details.push('错误码 ' + status.last_auth_code);
+		if (status.auth_cooldown_until) {
+			var remain = Math.max(0, Math.round(status.auth_cooldown_until - Date.now() / 1000));
+			if (remain > 0)
+				details.push('鉴权冷却剩余 ' + remain + 's');
+		}
 		if (status.last_recovery) {
 			var recText = '最近自愈 ' + formatTs(status.last_recovery);
 			if (status.recovery_mode)
@@ -67,12 +96,28 @@ function describeStatus(raw, running) {
 			details.push(recText);
 		}
 
+		var headline;
+		var level;
+
+		if (status.state === 'online' && status.account_mismatch) {
+			level = 'warning';
+			headline = '在线（账号不一致） - 当前在线账号为 ' + (status.active_uid || '未知') +
+				'，与配置账号 ' + (cfgUser || '未配置') + ' 不一致（因原会话在线，尚未用新账号重登）';
+		}
+		else if (status.paused) {
+			level = 'warning';
+			headline = '已暂停 - ' + (status.message || '已手动下线，自动认证已暂停');
+		}
+		else {
+			level = status.state === 'online' ? 'success' :
+				status.state === 'authenticating' ? 'notice' : 'warning';
+			headline = (labels[status.state] || status.state || '未知') +
+				' - ' + (status.message || '');
+		}
+
 		return {
-			level: status.state === 'online' ? 'success' :
-				status.state === 'authenticating' ? 'notice' : 'warning',
-			text: (labels[status.state] || status.state || '未知') +
-				' - ' + (status.message || '') +
-				(details.length ? '（' + details.join('，') + '）' : '')
+			level: level,
+			text: headline + (details.length ? '（' + details.join('，') + '）' : '')
 		};
 	}
 	catch (error) {
@@ -101,13 +146,101 @@ return view.extend({
 
 	render: function(data) {
 		var running = serviceRunning(data[0]);
+		var actionBusy = false;
+		var actionBtns = [];
+
+		function setActionBusy(busy) {
+			actionBusy = busy;
+			actionBtns.forEach(function(btn) {
+				btn.disabled = busy;
+			});
+		}
+
+		function runAction(label, confirmMsg, rpcFn) {
+			if (actionBusy)
+				return;
+			if (confirmMsg && !window.confirm(confirmMsg))
+				return;
+
+			setActionBusy(true);
+			ui.showModal(label, [
+				E('p', { 'class': 'spinning' }, [ '正在执行 ' + label + '，请稍候...' ])
+			]);
+
+			rpcFn().then(function(res) {
+				return Promise.all([
+					callServiceList('campus-portal'),
+					fs.read('/tmp/campus-portal.status').catch(function() { return ''; })
+				]).then(function(refreshed) {
+					updateStatus(refreshed[1], serviceRunning(refreshed[0]));
+					ui.hideModal();
+					setActionBusy(false);
+
+					if (res && res.ok === false) {
+						var msg = (res.status && res.status.message) ? res.status.message : ('退出码 ' + res.code);
+						ui.addNotification(null, E('p', {}, [ label + '失败: ' + msg ]), 'warning');
+					}
+					else {
+						ui.addNotification(null, E('p', {}, [ label + '已完成。' ]), 'info');
+					}
+				});
+			}).catch(function(err) {
+				ui.hideModal();
+				setActionBusy(false);
+				ui.addNotification(null, E('p', {}, [ label + '请求失败: ' + (err && err.message ? err.message : err) ]), 'danger');
+			});
+		}
+
+		var reloginBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-action',
+			'click': function() {
+				runAction(
+					'下线并重新认证',
+					'确认先注销当前校园网会话，再使用当前已保存的账号密码重新认证？期间网络将短暂中断约 1–3 秒。',
+					callPortalRelogin
+				);
+			}
+		}, [ '下线并重新认证' ]);
+
+		var logoutBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-reset',
+			'click': function() {
+				runAction(
+					'手动下线',
+					'确认手动下线校园网并暂停自动认证？暂停后外网将保持断开，直到点击“立即认证 / 恢复自动认证”或“下线并重新认证”。',
+					callPortalLogout
+				);
+			}
+		}, [ '手动下线' ]);
+
+		var loginBtn = E('button', {
+			'type': 'button',
+			'class': 'btn cbi-button cbi-button-apply',
+			'click': function() {
+				runAction(
+					'立即认证 / 恢复自动认证',
+					null,
+					callPortalLogin
+				);
+			}
+		}, [ '立即认证 / 恢复自动认证' ]);
+
+		actionBtns.push(reloginBtn, logoutBtn, loginBtn);
+
 		var statusNode = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ '运行状态' ]),
 			E('div', {
 				'id': 'campus-portal-status',
 				'class': 'alert-message'
-			}, [ '正在读取...' ])
+			}, [ '正在读取...' ]),
+			E('div', {
+				'class': 'cbi-page-actions',
+				'style': 'margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap;'
+			}, actionBtns)
 		]);
+
 		var map = new form.Map('campus_portal', '校园网 Portal 认证',
 			'支持秒级公网 ICMP 保活与 <3s 原地广播 DHCP 绑定自愈；认证前自动读取 WAN IPv4、WAN MAC 与 Portal IP。');
 		var section = map.section(form.NamedSection, 'main', 'service', '认证与保活设置');
@@ -128,7 +261,7 @@ return view.extend({
 
 		option = section.option(form.Value, 'username', '账号');
 		option.rmempty = false;
-		option.description = '只填写校园网账号。程序会自动添加 ,0,，并自动移除误填的运营商后缀。';
+		option.description = '只填写校园网账号。程序会自动添加 ,0,，并自动移除误填的运营商后缀。修改账号后若当前已有旧会话在线，可点击上方“下线并重新认证”切换。';
 
 		option = section.option(form.Value, 'password', '密码');
 		option.password = true;
@@ -137,7 +270,7 @@ return view.extend({
 		option = section.option(form.Flag, 'probe_enabled', '启用快速公网保活');
 		option.default = option.enabled;
 		option.rmempty = false;
-		option.description = '绑定 WAN 口低频高频率发送轻量 ICMP 探针，不给认证服务器造成压力即可秒级发现掉线或链路假死。';
+		option.description = '绑定 WAN 口低开销发送轻量 ICMP 探针，不给认证服务器造成压力即可秒级发现掉线或链路假死。';
 
 		option = section.option(form.Value, 'probe_host', '公网探测目标');
 		option.default = '223.5.5.5';

@@ -36,10 +36,13 @@ student001
 
 即使误填运营商后缀，例如 `student001@isp`，程序也会自动去掉 `@isp`。该后缀不需要填写。
 
-## 自动处理与自愈机制（v1.3.0 新增）
+## 自动处理与自愈机制（v1.3.0 / v1.4.0）
 
 - 自动读取 WAN IPv4、WAN MAC（明文大写）及通过校园 DNS 解析 Portal IP 并缓存
 - 自动使用 `curl --resolve` 绕过 DNS rebind，遇到时间未同步导致的 `curl 60` 时自动 `--insecure` 重试
+- **真实在线账号展示与错配告警（v1.4.0）**：解析 `/drcom/chkstatus` 返回的真实在线账号 `uid` / `AC`，当与配置账号不一致时在状态栏以 warning 高亮提示，避免误判已切换账号
+- **手动下线与切号重登（v1.4.0）**：支持 `logout`（下线并暂停自动认证）、`relogin`（下线旧会话并用当前配置重新认证）与 `login`（恢复自动认证），通过最小权限 `rpcd` 接口在 LuCI 一键操作，并带进程锁防守护进程抢跑
+- **认证拒绝诊断与防爆破冷却（v1.4.0）**：记录脱敏诊断日志与 `curl` 错误摘要，对服务端明确鉴权拒绝按 `60s / 120s / 300s / 600s` 冷却退避（修改账号或密码后立即清零）
 - **秒级公网 ICMP 保活**：通过 `ping -I <wan>` 低开销探测 `223.5.5.5`（默认 5 秒），避免高频轮询认证服务器；仅当连续 2 次失败时才进入快速认证/链路判定
 - **零误杀交叉校验**：认证服务器暂不可达但公网探测正常时，保持当前连接，绝不误重启 WAN
 - **<3s 原地广播 DHCP 重建绑定 + 兜底重载**：
@@ -72,13 +75,13 @@ make package/luci-app-campus-portal/compile V=s
 OpenWrt 25.12 及以上：
 
 ```sh
-apk add --allow-untrusted ./luci-app-campus-portal-1.3.0-r1.apk
+apk add --allow-untrusted ./luci-app-campus-portal-1.4.0-r1.apk
 ```
 
 OpenWrt 24.10 及以下：
 
 ```sh
-opkg install --force-signature ./luci-app-campus-portal_1.3.0-r1_all.ipk
+opkg install --force-signature ./luci-app-campus-portal_1.4.0-r1_all.ipk
 ```
 
 安装后启用服务：

@@ -5,6 +5,9 @@ import * as fs from "fs";
 const APP = "campus-portal";
 const STATUS_FILE = "/tmp/campus-portal.status";
 const RECOVERY_FILE = "/tmp/campus-portal.recovery";
+const PAUSED_FILE = "/tmp/campus-portal.paused";
+const LOCK_DIR = "/tmp/campus-portal.lock";
+const AUTH_BACKOFF_FILE = "/tmp/campus-portal.auth";
 const DHCP_HOOK_FILE = "/tmp/campus-portal-dhcp-hook.sh";
 const DHCP_IP_FILE = "/tmp/campus-portal-dhcp.ip";
 
@@ -12,6 +15,7 @@ const PORTAL_BASE_URL = "https://login.csust.edu.cn:802";
 const PORTAL_HOST = "login.csust.edu.cn";
 const PORTAL_FALLBACK_IP = "192.168.7.221";
 const LOGIN_PATH = "/eportal/portal/login";
+const LOGOUT_PATH = "/eportal/portal/logout";
 const STATUS_URL = "https://login.csust.edu.cn/drcom/chkstatus";
 
 const ACCOUNT_PREFIX = ",0,";
@@ -21,6 +25,10 @@ const JS_VERSION = "4.2.1";
 const TERMINAL_TYPE = "1";
 const LOGIN_METHOD = "1";
 const LOGIN_CALLBACK = "dr_login";
+const LOGOUT_CALLBACK = "dr_logout";
+const DEFAULT_AC_LOGOUT = "0";
+const DEFAULT_REGISTER_MODE = "1";
+const DEFAULT_VLAN_ID = "1";
 
 const CONNECT_TIMEOUT = 5;
 const REQUEST_TIMEOUT = 12;
@@ -32,8 +40,10 @@ const DEFAULT_PROBE_HOST = "223.5.5.5";
 const DEFAULT_PROBE_INTERVAL = 5;
 const DEFAULT_RECOVERY_COOLDOWN = 60;
 const MAX_RECOVERY_COOLDOWN = 600;
+const AUTH_REJECT_BACKOFF = [ 60, 120, 300, 600 ];
 
 let last_log_state = null;
+let last_log_message = null;
 let cached_portal_ip = PORTAL_FALLBACK_IP;
 
 function byte_at(value, index) {
@@ -83,6 +93,150 @@ function read_uptime_ms() {
 		frac = substr(frac, 0, 3);
 
 	return sec * 1000 + (+frac);
+}
+
+function current_pid() {
+	let raw = read_file_all("/proc/self/stat");
+	if (raw) {
+		let matched = match(trim(raw), /^([0-9]+)/);
+		if (matched)
+			return matched[1];
+	}
+
+	return null;
+}
+
+function stderr_summary(raw) {
+	let text = replace(`${raw || ""}`, /[\r\n\t]+/g, " ");
+	text = replace(text, /\s+/g, " ");
+	text = trim(text);
+	text = replace(text, /^curl:\s*\([0-9]+\)\s*/, "");
+	text = trim(text);
+	return length(text) > 120 ? substr(text, 0, 120) : text;
+}
+
+function run_capture_stderr(argv) {
+	let command = [];
+
+	for (let index = 0; index < length(argv); index++) {
+		let value = replace(`${argv[index]}`, /'/g, "'\\''");
+		push(command, `'${value}'`);
+	}
+
+	let pid = current_pid() || `${time()}`;
+	let err_file = `/tmp/campus-portal-err.${pid}`;
+	let err_quoted = replace(err_file, /'/g, "'\\''");
+	let proc = fs.popen(`${join(" ", command)} 2>'${err_quoted}'`, "r");
+	if (!proc) {
+		fs.unlink(err_file);
+		return { code: 127, output: "", stderr: "" };
+	}
+
+	let output = proc.read("all") || "";
+	let code = proc.close();
+	let stderr = read_file_all(err_file) || "";
+	fs.unlink(err_file);
+
+	return { code: code, output: output, stderr: stderr };
+}
+
+function format_curl_error(prefix, result) {
+	let summary = stderr_summary(result ? result.stderr : "");
+	if (length(summary) > 0)
+		return `${prefix} (curl ${result.code}: ${summary})`;
+
+	return `${prefix} (curl ${result.code})`;
+}
+
+function is_paused() {
+	return fs.stat(PAUSED_FILE) != null;
+}
+
+function set_paused(reason) {
+	let payload = {
+		paused: true,
+		timestamp: time(),
+		reason: reason || "manual-logout"
+	};
+	return write_file_atomic(PAUSED_FILE, sprintf("%J\n", payload), 0600);
+}
+
+function clear_paused() {
+	fs.unlink(PAUSED_FILE);
+}
+
+function lock_pid_alive() {
+	let raw = read_file_all(`${LOCK_DIR}/pid`);
+	if (!raw)
+		return false;
+
+	let pid = trim(raw);
+	if (!match(pid, /^[0-9]+$/))
+		return false;
+
+	return fs.stat(`/proc/${pid}/stat`) != null;
+}
+
+function cleanup_stale_lock() {
+	let info = fs.stat(LOCK_DIR);
+	if (!info)
+		return;
+
+	if (lock_pid_alive())
+		return;
+
+	let age = time() - (info.mtime || 0);
+	let has_pid_file = fs.stat(`${LOCK_DIR}/pid`) != null;
+	if (has_pid_file || age > 60) {
+		fs.unlink(`${LOCK_DIR}/pid`);
+		fs.rmdir(LOCK_DIR);
+	}
+}
+
+function acquire_lock(wait_ms) {
+	let deadline = read_uptime_ms() + (wait_ms || 0);
+
+	while (true) {
+		if (fs.mkdir(LOCK_DIR, 0700)) {
+			let pid = current_pid() || "0";
+			let file = fs.open(`${LOCK_DIR}/pid`, "w", 0600);
+			if (file) {
+				file.write(`${pid}\n`);
+				file.close();
+			}
+			return true;
+		}
+
+		cleanup_stale_lock();
+		if (fs.mkdir(LOCK_DIR, 0700)) {
+			let pid = current_pid() || "0";
+			let file = fs.open(`${LOCK_DIR}/pid`, "w", 0600);
+			if (file) {
+				file.write(`${pid}\n`);
+				file.close();
+			}
+			return true;
+		}
+
+		if (read_uptime_ms() >= deadline)
+			return false;
+
+		sleep(100);
+	}
+}
+
+function release_lock() {
+	fs.unlink(`${LOCK_DIR}/pid`);
+	fs.rmdir(LOCK_DIR);
+}
+
+function first_value(object, keys) {
+	for (let key in keys) {
+		if (object && object[key] != null && `${object[key]}` != "")
+			return object[key];
+	}
+
+	return null;
 }
 
 function run_capture(argv) {
@@ -221,10 +375,11 @@ function write_status(state, message, extra) {
 
 	write_file_atomic(STATUS_FILE, sprintf("%J\n", data), 0600);
 
-	if (state != last_log_state) {
+	if (state != last_log_state || message != last_log_message) {
 		log_message(state == "error" ? "err" : "notice",
 			`${state}: ${message}`);
 		last_log_state = state;
+		last_log_message = message;
 	}
 }
 
@@ -267,15 +422,163 @@ function normalize_mac(raw) {
 	return output;
 }
 
-function status_extra(cfg, wan) {
+function cred_fingerprint(username, password) {
+	let input = `${normalize_account(username || "")}\n${password || ""}`;
+	let h1 = 2166136261;
+	let h2 = 5381;
+
+	for (let index = 0; index < length(input); index++) {
+		let b = byte_at(input, index);
+		h1 = ((h1 ^ b) * 16777619) & 0xffffffff;
+		h2 = (((h2 << 5) + h2) + b) & 0xffffffff;
+	}
+
+	return sprintf("%08x%08x", h1, h2);
+}
+
+function sanitize_response(raw, password) {
+	let text = replace(`${raw || ""}`, /[\r\n\t]+/g, " ");
+	text = replace(text, /\s+/g, " ");
+	text = trim(text);
+
+	if (password && length(password) > 0) {
+		let pos = index(text, password);
+		while (pos >= 0) {
+			text = substr(text, 0, pos) + "***" + substr(text, pos + length(password));
+			pos = index(text, password);
+		}
+	}
+
+	return length(text) > 200 ? substr(text, 0, 200) : text;
+}
+
+function read_auth_backoff() {
+	let raw = read_file_all(AUTH_BACKOFF_FILE);
+	if (!raw)
+		return { cred_fp: null, count: 0, next_ts: 0, last_code: null, last_msg: null };
+
+	try {
+		let data = json(raw);
+		return {
+			cred_fp: data.cred_fp || null,
+			count: +(data.count || 0),
+			next_ts: +(data.next_ts || 0),
+			last_code: data.last_code != null ? `${data.last_code}` : null,
+			last_msg: data.last_msg != null ? `${data.last_msg}` : null
+		};
+	}
+	catch (error) {
+		return { cred_fp: null, count: 0, next_ts: 0, last_code: null, last_msg: null };
+	}
+}
+
+function write_auth_backoff(state) {
+	write_file_atomic(AUTH_BACKOFF_FILE, sprintf("%J\n", state), 0600);
+}
+
+function clear_auth_backoff() {
+	fs.unlink(AUTH_BACKOFF_FILE);
+}
+
+function compute_auth_reject_cooldown(fail_count) {
+	if (fail_count <= 0)
+		return 0;
+
+	let idx = fail_count - 1;
+	if (idx >= length(AUTH_REJECT_BACKOFF))
+		idx = length(AUTH_REJECT_BACKOFF) - 1;
+
+	return AUTH_REJECT_BACKOFF[idx];
+}
+
+function extract_account_id(value) {
+	let account = trim(`${value || ""}`);
+
+	if (substr(account, 0, length(ACCOUNT_PREFIX)) == ACCOUNT_PREFIX)
+		account = substr(account, length(ACCOUNT_PREFIX));
+
+	let suffix = index(account, "@");
+	if (suffix >= 0)
+		account = substr(account, 0, suffix);
+
+	return trim(account);
+}
+
+function extract_active_info(data) {
+	let raw_uid = first_value(data, [ "uid", "AC" ]);
+	let raw_ip = first_value(data, [ "v4ip", "v46ip" ]);
+	let raw_mac = first_value(data, [ "olmac" ]);
+
+	let active_uid = raw_uid != null ? trim(`${raw_uid}`) : null;
+	if (active_uid == "")
+		active_uid = null;
+
+	let active_ip = raw_ip != null ? trim(`${raw_ip}`) : null;
+	if (active_ip == "")
+		active_ip = null;
+
+	let active_mac = null;
+	if (raw_mac != null) {
+		let trimmed_mac = trim(`${raw_mac}`);
+		if (length(trimmed_mac) > 0)
+			active_mac = normalize_mac(trimmed_mac) || trimmed_mac;
+	}
+
 	return {
-		username: normalize_account(cfg.username),
-		ip: wan.ip,
-		mac: normalize_mac(wan.mac),
-		device: wan.device,
-		portal_ip: wan.portal_ip,
-		probe_host: cfg.probe_enabled ? cfg.probe_host : null
+		active_uid: active_uid,
+		active_ip: active_ip,
+		active_mac: active_mac
 	};
+}
+
+function is_account_mismatch(configured_username, active_uid) {
+	let cfg_id = extract_account_id(configured_username);
+	let online_id = extract_account_id(active_uid);
+
+	return length(cfg_id) > 0 && length(online_id) > 0 && cfg_id != online_id;
+}
+
+function status_extra(cfg, wan, opts) {
+	let configured = (cfg && cfg.username && length(trim(`${cfg.username}`)) > 0)
+		? normalize_account(cfg.username)
+		: "";
+	let extra = {
+		username: configured,
+		configured_username: configured,
+		ip: wan ? wan.ip : null,
+		mac: wan && wan.mac ? normalize_mac(wan.mac) : null,
+		device: wan ? wan.device : null,
+		portal_ip: wan ? wan.portal_ip : null,
+		probe_host: (cfg && cfg.probe_enabled) ? cfg.probe_host : null,
+		paused: is_paused()
+	};
+
+	if (opts && opts.chk_data) {
+		let active = extract_active_info(opts.chk_data);
+		extra.active_uid = active.active_uid;
+		extra.active_ip = active.active_ip;
+		extra.active_mac = active.active_mac;
+		extra.account_mismatch = is_account_mismatch(cfg ? cfg.username : "", active.active_uid);
+	}
+
+	if (opts && opts.auth_diag) {
+		extra.auth_rejected = true;
+		if (opts.auth_diag.ret_code != null)
+			extra.last_auth_code = `${opts.auth_diag.ret_code}`;
+		if (opts.auth_diag.msg != null)
+			extra.last_auth_msg = `${opts.auth_diag.msg}`;
+		if (opts.auth_diag.cooldown_until != null)
+			extra.auth_cooldown_until = +opts.auth_diag.cooldown_until;
+	}
+
+	return extra;
+}
+
+function online_status_message(base_msg, extra) {
+	if (extra && extra.account_mismatch)
+		return `${base_msg}（当前在线账号 ${extra.active_uid} 与配置账号 ${extra.configured_username} 不一致）`;
+
+	return base_msg;
 }
 
 function read_mac(device) {
@@ -503,10 +806,10 @@ function build_curl_get_argv(cfg, wan, url, pairs, insecure, fast_mode) {
 }
 
 function curl_get(cfg, wan, url, pairs, fast_mode) {
-	let result = run_capture(build_curl_get_argv(cfg, wan, url, pairs, false, fast_mode));
+	let result = run_capture_stderr(build_curl_get_argv(cfg, wan, url, pairs, false, fast_mode));
 	if (result.code == 60) {
 		log_message("warn", "TLS 证书校验失败 (curl 60，可能因设备尚未同步时间)，自动使用 --insecure 重试");
-		return run_capture(build_curl_get_argv(cfg, wan, url, pairs, true, fast_mode));
+		return run_capture_stderr(build_curl_get_argv(cfg, wan, url, pairs, true, fast_mode));
 	}
 
 	return result;
@@ -552,15 +855,6 @@ function parse_jsonp(text) {
 			return null;
 		}
 	}
-}
-
-function first_value(object, keys) {
-	for (let key in keys) {
-		if (object && object[key] != null && `${object[key]}` != "")
-			return object[key];
-	}
-
-	return null;
 }
 
 function response_success(object) {
@@ -610,6 +904,28 @@ function build_login_pairs(cfg, wan) {
 	];
 }
 
+function build_logout_pairs(cfg, wan) {
+	let mac = (wan && wan.mac ? normalize_mac(wan.mac) : null) || "000000000000";
+
+	return [
+		{ key: "callback", value: LOGOUT_CALLBACK },
+		{ key: "login_method", value: LOGIN_METHOD },
+		{ key: "user_account", value: "drcom" },
+		{ key: "user_password", value: "123" },
+		{ key: "ac_logout", value: DEFAULT_AC_LOGOUT },
+		{ key: "register_mode", value: DEFAULT_REGISTER_MODE },
+		{ key: "wlan_user_ip", value: wan.ip },
+		{ key: "wlan_user_ipv6", value: "" },
+		{ key: "wlan_vlan_id", value: DEFAULT_VLAN_ID },
+		{ key: "wlan_user_mac", value: mac },
+		{ key: "wlan_ac_ip", value: GATEWAY_IP },
+		{ key: "wlan_ac_name", value: GATEWAY_NAME },
+		{ key: "jsVersion", value: JS_VERSION },
+		{ key: "lang", value: "zh-cn" },
+		{ key: "v", value: `${time()}` }
+	];
+}
+
 function check_online(cfg, wan, fast_mode) {
 	let result = curl_get(cfg, wan, STATUS_URL, [
 		{ key: "callback", value: "dr_status" },
@@ -621,7 +937,7 @@ function check_online(cfg, wan, fast_mode) {
 		return {
 			state: "unknown",
 			curl_code: result.code,
-			message: `在线状态接口请求失败 (curl ${result.code})`
+			message: format_curl_error("在线状态接口请求失败", result)
 		};
 
 	let data = parse_jsonp(result.output);
@@ -646,27 +962,164 @@ function login(cfg, wan, fast_mode) {
 	if (result.code != 0)
 		return {
 			ok: false,
-			message: `登录请求失败 (curl ${result.code})`
+			auth_rejected: false,
+			message: format_curl_error("登录请求失败", result)
 		};
 
 	let data = parse_jsonp(result.output);
 
 	if (response_success(data))
-		return { ok: true, message: "认证接口返回成功" };
+		return { ok: true, data: data, message: "认证接口返回成功" };
+
+	let res_val = first_value(data, [ "result", "code", "status" ]);
+	let ret_code = first_value(data, [ "ret_code", "retCode", "errcode" ]);
+	let ss5 = first_value(data, [ "ss5" ]);
+	let msg = response_message(data, result.output);
+	let code_tag = ret_code != null ? `${ret_code}` : (res_val != null ? `${res_val}` : null);
+
+	log_message("err", sprintf(
+		"认证被拒: account=%s ip=%s result=%s ret_code=%s ss5=%s msg=%s raw=%s",
+		normalize_account(cfg.username),
+		wan.ip || "-",
+		res_val != null ? `${res_val}` : "-",
+		ret_code != null ? `${ret_code}` : "-",
+		ss5 != null ? `${ss5}` : "-",
+		msg || "-",
+		sanitize_response(result.output, cfg.password)
+	));
 
 	return {
 		ok: false,
-		message: `认证接口拒绝: ${response_message(data, result.output)}`
+		auth_rejected: true,
+		ret_code: code_tag,
+		msg: msg,
+		message: ret_code != null ? `认证接口拒绝 (${ret_code}): ${msg}` : `认证接口拒绝: ${msg}`
 	};
 }
 
-function login_and_verify(cfg, wan, fast_mode) {
+function logout_portal(cfg, wan, fast_mode) {
+	let result = curl_get(
+		cfg,
+		wan,
+		`${PORTAL_BASE_URL}${LOGOUT_PATH}`,
+		build_logout_pairs(cfg, wan),
+		fast_mode
+	);
+
+	if (result.code != 0)
+		return {
+			ok: false,
+			message: format_curl_error("下线请求失败", result)
+		};
+
+	let data = parse_jsonp(result.output);
+	if (response_success(data))
+		return { ok: true, data: data, message: response_message(data, result.output) || "下线接口返回成功" };
+
+	return {
+		ok: false,
+		message: `下线接口拒绝: ${response_message(data, result.output)}`
+	};
+}
+
+function logout_and_verify(cfg, wan, fast_mode) {
+	let res = logout_portal(cfg, wan, fast_mode);
+	let retry_sleep = fast_mode ? 400 : 500;
+
+	for (let attempt = 0; attempt < 5; attempt++) {
+		sleep(attempt == 0 ? 350 : retry_sleep);
+
+		let verified = check_online(cfg, wan, fast_mode);
+		if (verified.state == "offline")
+			return { ok: true, data: verified.data };
+	}
+
+	let final_chk = check_online(cfg, wan, fast_mode);
+	if (final_chk.state == "offline")
+		return { ok: true, data: final_chk.data };
+
+	log_message("warn", sprintf(
+		"下线校验未确认离线: state=%s detail=%s",
+		final_chk.state || "unknown",
+		sanitize_response(res.message, "")
+	));
+
+	return {
+		ok: false,
+		chk_state: final_chk.state,
+		chk_data: final_chk.data,
+		message: res.ok ? "下线接口返回成功，但校园网仍处于在线状态（刚登录的会话在校园网侧可能需 2–3 分钟后才允许注销）" : res.message
+	};
+}
+
+function login_and_verify(cfg, wan, fast_mode, respect_backoff) {
+	let fp = cred_fingerprint(cfg.username, cfg.password);
+	let ab = read_auth_backoff();
+
+	if (ab.cred_fp && ab.cred_fp != fp) {
+		clear_auth_backoff();
+		ab = { cred_fp: fp, count: 0, next_ts: 0, last_code: null, last_msg: null };
+	}
+
+	if (respect_backoff && ab.count > 0 && ab.next_ts > time()) {
+		let remain = ab.next_ts - time();
+		write_status(
+			"error",
+			`认证被拒冷却中 (${remain}s 后重试): ${ab.last_msg || "请检查账号或运营商状态"}`,
+			status_extra(cfg, wan, {
+				auth_diag: {
+					ret_code: ab.last_code,
+					msg: ab.last_msg,
+					cooldown_until: ab.next_ts
+				}
+			})
+		);
+		return {
+			ok: false,
+			auth_rejected: true,
+			in_cooldown: true,
+			ret_code: ab.last_code,
+			msg: ab.last_msg,
+			cooldown_until: ab.next_ts
+		};
+	}
+
 	write_status("authenticating", "检测到离线，正在认证", status_extra(cfg, wan));
 
 	let auth = login(cfg, wan, fast_mode);
 	if (!auth.ok) {
+		if (auth.auth_rejected) {
+			let next_count = (ab.cred_fp == fp ? ab.count : 0) + 1;
+			let delay = compute_auth_reject_cooldown(next_count);
+			let next_ts = time() + delay;
+
+			write_auth_backoff({
+				cred_fp: fp,
+				count: next_count,
+				next_ts: next_ts,
+				last_code: auth.ret_code,
+				last_msg: auth.msg
+			});
+
+			write_status("error", auth.message, status_extra(cfg, wan, {
+				auth_diag: {
+					ret_code: auth.ret_code,
+					msg: auth.msg,
+					cooldown_until: next_ts
+				}
+			}));
+
+			return {
+				ok: false,
+				auth_rejected: true,
+				ret_code: auth.ret_code,
+				msg: auth.msg,
+				cooldown_until: next_ts
+			};
+		}
+
 		write_status("error", auth.message, status_extra(cfg, wan));
-		return false;
+		return { ok: false, auth_rejected: false };
 	}
 
 	let max_attempts = fast_mode ? 4 : 5;
@@ -678,8 +1131,10 @@ function login_and_verify(cfg, wan, fast_mode) {
 
 		let verified = check_online(cfg, wan, fast_mode);
 		if (verified.state == "online") {
-			write_status("online", "认证成功并已确认在线", status_extra(cfg, wan));
-			return true;
+			clear_auth_backoff();
+			let extra = status_extra(cfg, wan, { chk_data: verified.data });
+			write_status("online", online_status_message("认证成功并已确认在线", extra), extra);
+			return { ok: true, data: verified.data };
 		}
 
 		if (attempt == 0)
@@ -687,7 +1142,7 @@ function login_and_verify(cfg, wan, fast_mode) {
 	}
 
 	write_status("error", "认证接口返回成功，但在线检查仍未通过", status_extra(cfg, wan));
-	return false;
+	return { ok: false, auth_rejected: false };
 }
 
 function split_nul_tokens(raw) {
@@ -845,11 +1300,17 @@ function recover_wan_dhcp(cfg, wan, test_only) {
 
 	if (dhcp_res.code == 0 && length(obtained_ip) > 0 && obtained_ip == wan.ip) {
 		let verified_online = false;
+		let verified_data = null;
 		let check = check_online(cfg, wan, true);
-		if (check.state == "online")
+		if (check.state == "online") {
 			verified_online = true;
-		else if (check.state == "offline")
-			verified_online = login_and_verify(cfg, wan, true);
+			verified_data = check.data;
+		}
+		else if (check.state == "offline") {
+			let lv = login_and_verify(cfg, wan, true, false);
+			verified_online = lv.ok;
+			verified_data = lv.data;
+		}
 
 		if (verified_online) {
 			let total_ms = read_uptime_ms() - start_ms;
@@ -863,7 +1324,8 @@ function recover_wan_dhcp(cfg, wan, test_only) {
 				rec_done.count = 0;
 			write_recovery_state(rec_done);
 
-			write_status("online", `WAN 绑定已原地自愈 (${total_ms}ms)`, status_extra(cfg, wan));
+			let extra = status_extra(cfg, wan, verified_data ? { chk_data: verified_data } : null);
+			write_status("online", online_status_message(`WAN 绑定已原地自愈 (${total_ms}ms)`, extra), extra);
 			log_message("notice", sprintf(
 				"WAN 原地快速自愈成功: obtained_ip=%s, dhcp=%dms, total=%dms, probe_ok=%s",
 				obtained_ip, dhcp_ms, total_ms, ping_ok ? "yes" : "no"
@@ -912,13 +1374,17 @@ function recover_wan_dhcp(cfg, wan, test_only) {
 	return { ok: false, mode: "ifup-fallback", obtained_ip: obtained_ip, extra_args: extra_summary, reason: reason };
 }
 
+function validate_interface_only(cfg) {
+	if (!match(cfg.interface, /^[A-Za-z0-9_.:-]+$/))
+		die("WAN 接口名称无效\n");
+}
+
 function validate_config(cfg) {
 	if (!cfg.username)
 		die("账号不能为空\n");
 	if (!cfg.password)
 		die("密码不能为空\n");
-	if (!match(cfg.interface, /^[A-Za-z0-9_.:-]+$/))
-		die("WAN 接口名称无效\n");
+	validate_interface_only(cfg);
 
 	if (cfg.interval < 10)
 		cfg.interval = 10;
@@ -936,18 +1402,19 @@ function validate_config(cfg) {
 		cfg.recovery_cooldown = 3600;
 }
 
-function ensure_online(cfg, probe_only, fast_mode) {
+function ensure_online(cfg, probe_only, fast_mode, respect_backoff) {
 	let wan = get_wan_info(cfg, fast_mode);
 
 	if (!wan.ip || !wan.mac) {
-		write_status("error", wan.error || "无法读取 WAN IP/MAC");
+		write_status("error", wan.error || "无法读取 WAN IP/MAC", status_extra(cfg, wan));
 		return false;
 	}
 
 	let current = check_online(cfg, wan, fast_mode);
 
 	if (current.state == "online") {
-		write_status("online", "校园网已在线", status_extra(cfg, wan));
+		let extra = status_extra(cfg, wan, { chk_data: current.data });
+		write_status("online", online_status_message("校园网已在线", extra), extra);
 		return true;
 	}
 
@@ -957,11 +1424,143 @@ function ensure_online(cfg, probe_only, fast_mode) {
 	}
 
 	if (probe_only) {
-		write_status("offline", "校园网离线（探针模式未认证）", status_extra(cfg, wan));
+		let extra = status_extra(cfg, wan);
+		write_status("offline", "校园网离线（探针模式未认证）", extra);
 		return false;
 	}
 
-	return login_and_verify(cfg, wan, fast_mode);
+	return login_and_verify(cfg, wan, fast_mode, respect_backoff).ok;
+}
+
+function write_paused_status(cfg) {
+	let wan = get_wan_info(cfg, true);
+	write_status("offline", "已手动下线，自动认证已暂停", status_extra(cfg, wan));
+}
+
+function run_logout(cfg) {
+	if (!acquire_lock(15000)) {
+		log_message("warn", "获取操作锁超时，无法执行手动下线");
+		return 1;
+	}
+
+	let exit_code = 1;
+	try {
+		set_paused("manual-logout");
+		let wan = get_wan_info(cfg, true);
+		if (!wan.ip || !wan.mac) {
+			write_status("error", wan.error || "无法读取 WAN IP/MAC", status_extra(cfg, wan));
+			exit_code = 1;
+		}
+		else {
+			let current = check_online(cfg, wan, true);
+			if (current.state == "offline") {
+				write_status("offline", "已手动下线，自动认证已暂停", status_extra(cfg, wan));
+				exit_code = 0;
+			}
+			else {
+				let res = logout_and_verify(cfg, wan, true);
+				if (res.ok) {
+					write_status("offline", "已手动下线，自动认证已暂停", status_extra(cfg, wan));
+					exit_code = 0;
+				}
+				else if (res.chk_state == "online") {
+					clear_paused();
+					write_status("error", res.message || "下线失败，校园网仍在线", status_extra(cfg, wan, { chk_data: res.chk_data }));
+					exit_code = 1;
+				}
+				else {
+					write_status("error", res.message || "下线状态未确认，已暂停自动认证", status_extra(cfg, wan));
+					exit_code = 1;
+				}
+			}
+		}
+	}
+	catch (error) {
+		write_status("error", `下线操作异常: ${error}`);
+		exit_code = 1;
+	}
+
+	release_lock();
+	return exit_code;
+}
+
+function run_relogin(cfg) {
+	if (!acquire_lock(15000)) {
+		log_message("warn", "获取操作锁超时，无法执行重新认证");
+		return 1;
+	}
+
+	let exit_code = 1;
+	try {
+		clear_paused();
+		clear_auth_backoff();
+		let wan = get_wan_info(cfg, false);
+		if (!wan.ip || !wan.mac) {
+			write_status("error", wan.error || "无法读取 WAN IP/MAC", status_extra(cfg, wan));
+			exit_code = 1;
+		}
+		else {
+			write_status("authenticating", "正在下线旧会话并重新认证", status_extra(cfg, wan));
+			let current = check_online(cfg, wan, true);
+
+			if (current.state == "online") {
+				let res = logout_and_verify(cfg, wan, true);
+				if (!res.ok) {
+					log_message("warn", sprintf(
+						"下线未确认离线 (%s)，尝试直接以配置账号重新认证覆盖旧会话",
+						res.message || "unknown"
+					));
+				}
+			}
+
+			let lv = login_and_verify(cfg, wan, true, false);
+			if (lv.ok) {
+				let extra = status_extra(cfg, wan, { chk_data: lv.data });
+				if (extra.account_mismatch) {
+					write_status(
+						"error",
+						`重新认证后当前在线账号仍为 ${extra.active_uid || "未知"}，与配置账号 ${extra.configured_username} 不一致`,
+						extra
+					);
+					exit_code = 1;
+				}
+				else {
+					reset_recovery_count();
+					exit_code = 0;
+				}
+			}
+		}
+	}
+	catch (error) {
+		write_status("error", `重新认证异常: ${error}`);
+		exit_code = 1;
+	}
+
+	release_lock();
+	return exit_code;
+}
+
+function run_login(cfg) {
+	if (!acquire_lock(15000)) {
+		log_message("warn", "获取操作锁超时，无法执行认证");
+		return 1;
+	}
+
+	let ok = false;
+	try {
+		clear_paused();
+		clear_auth_backoff();
+		ok = ensure_online(cfg, false, false, false);
+		if (ok)
+			reset_recovery_count();
+	}
+	catch (error) {
+		write_status("error", `认证异常: ${error}`);
+		ok = false;
+	}
+
+	release_lock();
+	return ok ? 0 : 1;
 }
 
 function run_recover_test(cfg) {
@@ -1055,18 +1654,79 @@ function selftest() {
 		validate_probe_host("119.29.29.29") == "119.29.29.29" &&
 		validate_probe_host("bad host;rm -rf") == DEFAULT_PROBE_HOST;
 
-	let extra_obj = status_extra(cfg, wan);
+	let extra_obj = status_extra(cfg, wan, { chk_data: { uid: "student001@telecom", v4ip: "10.1.2.3", olmac: "aa:bb:cc:dd:ee:ff" } });
 	let status_extra_ok =
 		extra_obj.username == ",0,student001" &&
-		extra_obj.mac == "AABBCCDDEEFF";
+		extra_obj.configured_username == ",0,student001" &&
+		extra_obj.mac == "AABBCCDDEEFF" &&
+		extra_obj.active_uid == "student001@telecom" &&
+		extra_obj.active_mac == "AABBCCDDEEFF" &&
+		extra_obj.account_mismatch == false;
+
+	let logout_pairs = build_logout_pairs(cfg, wan);
+	let logout_acct_ok = false;
+	let logout_pw_ok = false;
+	let logout_ac_ok = false;
+	let logout_reg_ok = false;
+	let logout_vlan_ok = false;
+	let logout_mac_ok = false;
+	let logout_gw_ip_ok = false;
+	let logout_gw_name_ok = false;
+	for (let index = 0; index < length(logout_pairs); index++) {
+		if (logout_pairs[index].key == "user_account" && logout_pairs[index].value == "drcom")
+			logout_acct_ok = true;
+		if (logout_pairs[index].key == "user_password" && logout_pairs[index].value == "123")
+			logout_pw_ok = true;
+		if (logout_pairs[index].key == "ac_logout" && logout_pairs[index].value == "0")
+			logout_ac_ok = true;
+		if (logout_pairs[index].key == "register_mode" && logout_pairs[index].value == "1")
+			logout_reg_ok = true;
+		if (logout_pairs[index].key == "wlan_vlan_id" && logout_pairs[index].value == DEFAULT_VLAN_ID)
+			logout_vlan_ok = true;
+		if (logout_pairs[index].key == "wlan_user_mac" && logout_pairs[index].value == "AABBCCDDEEFF")
+			logout_mac_ok = true;
+		if (logout_pairs[index].key == "wlan_ac_ip" && logout_pairs[index].value == GATEWAY_IP)
+			logout_gw_ip_ok = true;
+		if (logout_pairs[index].key == "wlan_ac_name" && logout_pairs[index].value == GATEWAY_NAME)
+			logout_gw_name_ok = true;
+	}
+	let logout_pairs_ok = logout_acct_ok && logout_pw_ok && logout_ac_ok &&
+		logout_reg_ok && logout_vlan_ok && logout_mac_ok && logout_gw_ip_ok && logout_gw_name_ok;
+
+	let mismatch_ok =
+		extract_account_id(",0,student002") == "student002" &&
+		extract_account_id("student001@telecom") == "student001" &&
+		is_account_mismatch(",0,student002", "student001@telecom") == true &&
+		is_account_mismatch(",0,student001", "student001@telecom") == false;
+
+	let auth_cooldown_ok =
+		compute_auth_reject_cooldown(0) == 0 &&
+		compute_auth_reject_cooldown(1) == 60 &&
+		compute_auth_reject_cooldown(2) == 120 &&
+		compute_auth_reject_cooldown(3) == 300 &&
+		compute_auth_reject_cooldown(4) == 600 &&
+		compute_auth_reject_cooldown(9) == 600;
+
+	let fp1 = cred_fingerprint("student001", "SecretPass1");
+	let fp2 = cred_fingerprint(",0,student001", "SecretPass1");
+	let fp3 = cred_fingerprint("student001", "SecretPass2");
+	let fp_ok = length(fp1) == 16 && fp1 == fp2 && fp1 != fp3 && index(fp1, "SecretPass1") < 0;
+
+	let sanitize_ok = index(sanitize_response("err password=SecretPass1\n", "SecretPass1"), "SecretPass1") < 0 &&
+		index(sanitize_response("err password=SecretPass1\n", "SecretPass1"), "***") >= 0;
+
+	let stderr_ok = stderr_summary("curl: (7) Failed to connect to 192.168.7.221 port 802: Network is unreachable\n") ==
+		"Failed to connect to 192.168.7.221 port 802: Network is unreachable";
+
 	let uptime_ok = read_uptime_ms() > 0;
 
 	let ok = account_ok && ip_ok && mac_ok &&
 		gateway_ip_ok && gateway_name_ok &&
 		method_ok && normalize_ok && url_ok && jsonp_ok &&
-		udhcpc_args_ok && cooldown_ok && probe_host_ok && status_extra_ok && uptime_ok;
+		udhcpc_args_ok && cooldown_ok && probe_host_ok && status_extra_ok &&
+		logout_pairs_ok && mismatch_ok && auth_cooldown_ok && fp_ok && sanitize_ok && stderr_ok && uptime_ok;
 
-	printf("selftest=%s account=%s ip=%s mac=%s gateway_ip=%s gateway_name=%s method=%s normalize=%s url=%s jsonp=%s udhcpc_args=%s cooldown=%s probe_host=%s status_extra=%s uptime=%s\n",
+	printf("selftest=%s account=%s ip=%s mac=%s gateway_ip=%s gateway_name=%s method=%s normalize=%s url=%s jsonp=%s udhcpc_args=%s cooldown=%s probe_host=%s status_extra=%s logout_pairs=%s mismatch=%s auth_cooldown=%s fp=%s sanitize=%s stderr=%s uptime=%s\n",
 		ok ? "ok" : "failed",
 		account_ok ? "ok" : "failed",
 		ip_ok ? "ok" : "failed",
@@ -1081,6 +1741,12 @@ function selftest() {
 		cooldown_ok ? "ok" : "failed",
 		probe_host_ok ? "ok" : "failed",
 		status_extra_ok ? "ok" : "failed",
+		logout_pairs_ok ? "ok" : "failed",
+		mismatch_ok ? "ok" : "failed",
+		auth_cooldown_ok ? "ok" : "failed",
+		fp_ok ? "ok" : "failed",
+		sanitize_ok ? "ok" : "failed",
+		stderr_ok ? "ok" : "failed",
 		uptime_ok ? "ok" : "failed");
 
 	return ok ? 0 : 1;
@@ -1089,16 +1755,19 @@ function selftest() {
 function handle_probe_outage(cfg) {
 	let wan = get_wan_info(cfg, true);
 	if (!wan.ip || !wan.mac) {
-		write_status("error", wan.error || "无法读取 WAN IP/MAC");
+		write_status("error", wan.error || "无法读取 WAN IP/MAC", status_extra(cfg, wan));
 		return false;
 	}
 
 	let current = check_online(cfg, wan, true);
 
 	if (current.state == "offline")
-		return login_and_verify(cfg, wan, true);
+		return login_and_verify(cfg, wan, true, true).ok;
 
 	if (current.state == "online") {
+		let extra = status_extra(cfg, wan, { chk_data: current.data });
+		if (extra.account_mismatch)
+			write_status("online", online_status_message("校园网已在线", extra), extra);
 		log_message("warn", `探测目标 ${cfg.probe_host} 暂不可达，但校园网处于在线状态，保持连接`);
 		return true;
 	}
@@ -1118,6 +1787,28 @@ function handle_probe_outage(cfg) {
 	return false;
 }
 
+function sleep_interruptible(total_ms) {
+	let remaining = total_ms;
+	while (remaining > 0) {
+		if (is_paused())
+			return false;
+		let chunk = remaining > 1000 ? 1000 : remaining;
+		sleep(chunk);
+		remaining -= chunk;
+	}
+	return !is_paused();
+}
+
+function auth_backoff_wait_sec(cfg) {
+	let ab = read_auth_backoff();
+	let fp = cred_fingerprint(cfg.username, cfg.password);
+	if (ab.cred_fp != fp || ab.count <= 0)
+		return 0;
+
+	let remain = ab.next_ts - time();
+	return remain > 0 ? remain : 0;
+}
+
 function main() {
 	let mode = ARGV[0] || "once";
 
@@ -1125,50 +1816,113 @@ function main() {
 		return selftest();
 
 	let cfg = load_config();
+
+	if (mode == "logout") {
+		validate_interface_only(cfg);
+		return run_logout(cfg);
+	}
+
 	validate_config(cfg);
 
 	if (mode == "probe")
-		return ensure_online(cfg, true, false) ? 0 : 1;
+		return ensure_online(cfg, true, false, false) ? 0 : 1;
 
-	if (mode == "once")
-		return ensure_online(cfg, false, false) ? 0 : 1;
+	if (mode == "once" || mode == "login")
+		return run_login(cfg);
+
+	if (mode == "relogin")
+		return run_relogin(cfg);
 
 	if (mode == "recover-test")
 		return run_recover_test(cfg);
 
 	if (mode != "daemon")
-		die("用法: campus-portal.uc [selftest|probe|once|recover-test|daemon]\n");
+		die("用法: campus-portal.uc [selftest|probe|once|login|logout|relogin|recover-test|daemon]\n");
 
 	let backoff = [ 15, 30, 60, 120, 300 ];
 	let failures = 0;
 	let unknown_streak = 0;
 	let portal_elapsed = 0;
 	let online = false;
+	let was_paused = is_paused();
 
-	try {
-		online = ensure_online(cfg, false, false);
-		if (online)
-			reset_recovery_count();
+	if (was_paused) {
+		write_paused_status(cfg);
 	}
-	catch (error) {
-		write_status("error", `未处理异常: ${error}`);
+	else if (acquire_lock(5000)) {
+		try {
+			online = ensure_online(cfg, false, false, true);
+			if (online)
+				reset_recovery_count();
+		}
+		catch (error) {
+			write_status("error", `未处理异常: ${error}`);
+		}
+		release_lock();
 	}
 
 	while (true) {
+		if (is_paused()) {
+			if (!was_paused && acquire_lock(0)) {
+				try {
+					if (is_paused()) {
+						write_paused_status(cfg);
+						was_paused = true;
+						online = false;
+					}
+				}
+				catch (error) {
+					write_status("error", `未处理异常: ${error}`);
+				}
+				release_lock();
+			}
+			sleep(cfg.probe_interval * 1000);
+			continue;
+		}
+
+		if (was_paused) {
+			was_paused = false;
+			failures = 0;
+			unknown_streak = 0;
+			portal_elapsed = 0;
+			if (acquire_lock(0)) {
+				try {
+					online = ensure_online(cfg, false, false, true);
+					if (online)
+						reset_recovery_count();
+				}
+				catch (error) {
+					write_status("error", `未处理异常: ${error}`);
+					online = false;
+				}
+				release_lock();
+			}
+			continue;
+		}
+
 		if (!cfg.probe_enabled) {
 			if (online) {
 				failures = 0;
 				unknown_streak = 0;
-				sleep(cfg.interval * 1000);
+				if (!sleep_interruptible(cfg.interval * 1000))
+					continue;
 			}
 			else {
 				let index = failures < length(backoff) ? failures : length(backoff) - 1;
-				sleep(backoff[index] * 1000);
+				let auth_wait = auth_backoff_wait_sec(cfg);
+				let wait_s = backoff[index];
+				if (auth_wait > wait_s)
+					wait_s = auth_wait;
+				if (!sleep_interruptible(wait_s * 1000))
+					continue;
 				failures++;
 			}
 
+			if (is_paused() || !acquire_lock(0))
+				continue;
+
 			try {
-				online = ensure_online(cfg, false, false);
+				online = ensure_online(cfg, false, false, true);
 				if (online) {
 					reset_recovery_count();
 					unknown_streak = 0;
@@ -1192,29 +1946,32 @@ function main() {
 				write_status("error", `未处理异常: ${error}`);
 				online = false;
 			}
+			release_lock();
 			continue;
 		}
 
 		// Fast ICMP keepalive mode
 		if (online) {
-			sleep(cfg.probe_interval * 1000);
+			if (!sleep_interruptible(cfg.probe_interval * 1000))
+				continue;
 			portal_elapsed += cfg.probe_interval;
+
+			if (is_paused() || !acquire_lock(0))
+				continue;
 
 			try {
 				let wan = get_wan_info(cfg, true);
 				if (!wan.ip || !wan.mac) {
 					online = false;
 					failures = 0;
-					continue;
 				}
-
-				if (ping_host(wan.device, cfg.probe_host, 1)) {
+				else if (ping_host(wan.device, cfg.probe_host, 1)) {
 					failures = 0;
 					reset_recovery_count();
 
 					if (portal_elapsed >= cfg.interval) {
 						portal_elapsed = 0;
-						let routine_ok = ensure_online(cfg, false, false);
+						let routine_ok = ensure_online(cfg, false, false, true);
 						if (!routine_ok) {
 							if (ping_host(wan.device, cfg.probe_host, 1)) {
 								log_message("warn", `例行检查异常，但公网 ${cfg.probe_host} 正常，保持在线`);
@@ -1225,32 +1982,43 @@ function main() {
 							}
 						}
 					}
-					continue;
 				}
-
-				// Transient packet drop guard: quick second ping after 300ms
-				sleep(300);
-				if (ping_host(wan.device, cfg.probe_host, 1)) {
-					failures = 0;
-					continue;
+				else {
+					// Transient packet drop guard: quick second ping after 300ms
+					sleep(300);
+					if (is_paused()) {
+						online = false;
+					}
+					else if (ping_host(wan.device, cfg.probe_host, 1)) {
+						failures = 0;
+					}
+					else {
+						// Confirmed outage -> classify immediately (offline -> login, dead link -> <3s in-place DHCP)
+						online = handle_probe_outage(cfg);
+						portal_elapsed = 0;
+						if (online)
+							failures = 0;
+					}
 				}
-
-				// Confirmed outage -> classify immediately (offline -> login, dead link -> <3s in-place DHCP)
-				online = handle_probe_outage(cfg);
-				portal_elapsed = 0;
-				if (online)
-					failures = 0;
 			}
 			catch (error) {
 				write_status("error", `未处理异常: ${error}`);
 				online = false;
 			}
+			release_lock();
 		}
 		else {
 			let index = failures < length(backoff) ? failures : length(backoff) - 1;
 			let wait_s = failures == 0 ? cfg.probe_interval : backoff[index];
-			sleep(wait_s * 1000);
+			let auth_wait = auth_backoff_wait_sec(cfg);
+			if (auth_wait > wait_s)
+				wait_s = auth_wait;
+			if (!sleep_interruptible(wait_s * 1000))
+				continue;
 			failures++;
+
+			if (is_paused() || !acquire_lock(0))
+				continue;
 
 			try {
 				online = handle_probe_outage(cfg);
@@ -1262,6 +2030,7 @@ function main() {
 				write_status("error", `未处理异常: ${error}`);
 				online = false;
 			}
+			release_lock();
 		}
 	}
 }

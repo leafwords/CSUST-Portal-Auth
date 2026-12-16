@@ -1,0 +1,77 @@
+#!/usr/bin/ucode
+
+import * as fs from "fs";
+
+const STATUS_FILE = "/tmp/campus-portal.status";
+const PAUSED_FILE = "/tmp/campus-portal.paused";
+const PROG = "/usr/libexec/campus-portal.uc";
+
+function read_status() {
+	let file = fs.open(STATUS_FILE, "r");
+	if (!file)
+		return null;
+
+	let raw = file.read("all");
+	file.close();
+	if (!raw)
+		return null;
+
+	try {
+		return json(raw);
+	}
+	catch (error) {
+		return null;
+	}
+}
+
+function is_paused() {
+	return fs.stat(PAUSED_FILE) != null;
+}
+
+function run_action(method) {
+	let proc = fs.popen(`/usr/bin/ucode '${PROG}' '${method}' >/dev/null 2>&1`, "r");
+	if (!proc)
+		return 127;
+
+	proc.read("all");
+	return proc.close();
+}
+
+if (ARGV[0] == "list") {
+	printf("%J\n", {
+		status: {},
+		logout: {},
+		relogin: {},
+		login: {}
+	});
+	exit(0);
+}
+
+if (ARGV[0] == "call") {
+	let method = ARGV[1];
+
+	if (method == "status") {
+		printf("%J\n", {
+			ok: true,
+			code: 0,
+			status: read_status(),
+			paused: is_paused()
+		});
+		exit(0);
+	}
+
+	if (method == "logout" || method == "relogin" || method == "login") {
+		let code = run_action(method);
+		printf("%J\n", {
+			ok: code == 0,
+			code: code,
+			status: read_status(),
+			paused: is_paused()
+		});
+		exit(0);
+	}
+
+	exit(1);
+}
+
+exit(1);
