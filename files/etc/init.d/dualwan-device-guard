@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/libexec/dualwan-device-guard.sh
+
+start_service() {
+	local dw_enabled guard_enabled
+
+	config_load campus_portal
+	config_get_bool dw_enabled dualwan enabled 0
+	config_get_bool guard_enabled dualwan guard_enabled 0
+	[ "$dw_enabled" -eq 1 ] && [ "$guard_enabled" -eq 1 ] || return 0
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param respawn 3600 5 5
+	procd_set_param file /etc/config/campus_portal
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger campus_portal
+}

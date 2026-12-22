@@ -50,6 +50,21 @@ student001
   - 拿回相同 IP 后同一进程立即完成 Portal 重新认证，实测通常 1.5~2.5 秒内恢复全网；
   - 若 IP 发生变更或原地自愈失败，自动降级执行 `ifup <iface>`，并通过 `/tmp/campus-portal.recovery` 持久化退避冷却，避免真断网时死循环重启
 
+## 可选：双线叠加、指定设备 MAC 通断与测速调权（v1.5.0）
+
+默认关闭（`dualwan.enabled='0'`），不影响原有单线用户。在需要利用同账号多设备名额叠加带宽时，可在 LuCI **`双线叠加与设备让位（可选）`** 中开启：
+
+- **独立副线守护（`campus-portal-wan2`）**：复用主线账号密码，默认以 `terminal_type=2`（移动端通道）认证，避免抢占主线 PC 名额（`terminal_type=1`）；支持识别 `已经在线` 响应。
+- **轻量 `nftables` 粘性分流（`dualwan-lb.sh`）**：
+  - 独立表 `inet dualwan` + 策略路由表（默认 `table 200`），不修改 `main` 主路由表；
+  - `priority 100` 位于常见 TPROXY（如 `UA3F` 的 `priority 20`）之后，使用高位标记 `0x20000/0x20000`，避免覆盖 `0x1c9`/`0xc9` 等低位 mark；
+  - 自带 `forward_aux`、`srcnat_aux`（`masquerade`）及副线出口 `TTL=64` 规则，副线异常时自动关闭分流切回主线。
+- **优雅排空（Graceful Drain）**：下线副线时先停止将新连接分配到副线，等待已有 `ESTABLISHED` 连接自然结束（最长 `drain_timeout` 秒，默认 15s）后再执行 Portal 注销；区分手动暂停与自动暂停，手动暂停时守卫脚本不会抢跑拉起。
+- **指定设备 MAC 自动通断（`dualwan-device-guard`）**：可配置任意目标设备 MAC（如平板/手机/笔记本，需关闭随机 MAC）。设备离线超过 `guard_offline_delay` 秒（默认 30s）自动优雅排空并断开副线腾出名额；重新连接路由器 Wi-Fi 超过 `guard_online_delay` 秒（默认 5s）自动恢复副线叠加。
+- **主副线测速与推荐权重（`dualwan-speedtest.sh`）**：在 LuCI 状态栏点击 **「主副线测速并推荐权重」**，分别绑定主线与副线并发测速，自动推荐 `1:1 / 2:1 / 3:1 / 4:1 / 5:1`（`mod=2..6`）并支持一键应用。
+
+> 前置要求：副线需先在 OpenWrt 网络中配置独立的 `macvlan` 接口（如 `wan2`，建议 `proto=dhcp`、`defaultroute=0`、`peerdns=0`、`ip4table=200`），并安装 `kmod-macvlan`。
+
 ## 构建
 
 构建 APK：
