@@ -1,19 +1,22 @@
 {
 	"luci-app-campus-portal": {
-		"description": "Grant access to the Campus Portal configuration, status, and control actions",
+		"description": "Grant access to the Campus Portal configuration, dual-WAN status, speedtest, and control actions",
 		"read": {
 			"file": {
-				"/tmp/campus-portal.status": [ "read" ]
+				"/tmp/campus-portal.status": [ "read" ],
+				"/tmp/campus-portal-wan2.status": [ "read" ],
+				"/tmp/dualwan-lb.state": [ "read" ],
+				"/tmp/dualwan-device-guard.state": [ "read" ]
 			},
 			"ubus": {
 				"rc": [ "list" ],
-				"campus_portal": [ "status" ]
+				"campus_portal": [ "status", "wan2_status", "clients" ]
 			},
 			"uci": [ "campus_portal" ]
 		},
 		"write": {
 			"ubus": {
-				"campus_portal": [ "logout", "relogin", "login" ]
+				"campus_portal": [ "logout", "relogin", "login", "wan2_login", "wan2_logout", "speedtest", "apply_weight", "setup_aux_iface" ]
 			},
 			"uci": [ "campus_portal" ]
 		}

@@ -6,13 +6,28 @@ const STATUS_FILE = "/tmp/campus-portal.status";
 const PAUSED_FILE = "/tmp/campus-portal.paused";
 const PROG = "/usr/libexec/campus-portal.uc";
 
-function read_status() {
-	let file = fs.open(STATUS_FILE, "r");
-	if (!file)
-		return null;
+const WAN2_STATUS_FILE = "/tmp/campus-portal-wan2.status";
+const WAN2_PAUSED_FILE = "/tmp/campus-portal-wan2.paused";
+const WAN2_MANUAL_FILE = "/tmp/campus-portal-wan2.manual";
+const LB_STATE_FILE = "/tmp/dualwan-lb.state";
+const GUARD_STATE_FILE = "/tmp/dualwan-device-guard.state";
+const WAN2_PROG = "/usr/libexec/campus-portal-wan2.sh";
+const LB_PROG = "/usr/libexec/dualwan-lb.sh";
+const SPEEDTEST_PROG = "/usr/libexec/dualwan-speedtest.sh";
+const SETUP_IFACE_PROG = "/usr/libexec/dualwan-setup-iface.sh";
 
-	let raw = file.read("all");
+function read_text(path) {
+	let file = fs.open(path, "r");
+	if (!file)
+		return "";
+
+	let raw = file.read("all") || "";
 	file.close();
+	return trim(raw);
+}
+
+function read_json_file(path) {
+	let raw = read_text(path);
 	if (!raw)
 		return null;
 
@@ -37,12 +52,66 @@ function run_action(method) {
 	return proc.close();
 }
 
+function run_cmd_capture(cmd) {
+	let proc = fs.popen(cmd, "r");
+	if (!proc)
+		return { code: 127, output: "" };
+
+	let output = proc.read("all") || "";
+	let code = proc.close();
+	return { code: code, output: output };
+}
+
+function wan2_payload() {
+	let lb_state = read_text(LB_STATE_FILE) || "unknown";
+	let weight_mod = trim(run_cmd_capture("/sbin/uci -q get campus_portal.dualwan.weight_mod").output);
+	if (!match(weight_mod, /^[2-6]$/))
+		weight_mod = "5";
+
+	return {
+		ok: true,
+		status: read_json_file(WAN2_STATUS_FILE),
+		lb_state: lb_state,
+		weight_mod: +weight_mod,
+		weight_label: `${(+weight_mod) - 1}:1`,
+		paused: fs.stat(WAN2_PAUSED_FILE) != null,
+		manual_paused: fs.stat(WAN2_MANUAL_FILE) != null,
+		guard: read_json_file(GUARD_STATE_FILE)
+	};
+}
+
+function read_dhcp_clients() {
+	let raw = read_text("/tmp/dhcp.leases");
+	let list = [];
+	if (!raw)
+		return list;
+
+	for (let line in split(raw, "\n")) {
+		let cols = split(trim(line), /\s+/);
+		if (length(cols) >= 4) {
+			let mac = cols[1];
+			let ip = cols[2];
+			let host = cols[3] == "*" ? "" : cols[3];
+			if (match(mac, /^[0-9A-Fa-f:]{17}$/))
+				push(list, { mac: mac, ip: ip, hostname: host });
+		}
+	}
+	return list;
+}
+
 if (ARGV[0] == "list") {
 	printf("%J\n", {
 		status: {},
 		logout: {},
 		relogin: {},
-		login: {}
+		login: {},
+		wan2_status: {},
+		wan2_login: {},
+		wan2_logout: {},
+		speedtest: { apply: true },
+		apply_weight: { weight_mod: 5 },
+		setup_aux_iface: {},
+		clients: {}
 	});
 	exit(0);
 }
@@ -54,7 +123,7 @@ if (ARGV[0] == "call") {
 		printf("%J\n", {
 			ok: true,
 			code: 0,
-			status: read_status(),
+			status: read_json_file(STATUS_FILE),
 			paused: is_paused()
 		});
 		exit(0);
@@ -65,9 +134,106 @@ if (ARGV[0] == "call") {
 		printf("%J\n", {
 			ok: code == 0,
 			code: code,
-			status: read_status(),
+			status: read_json_file(STATUS_FILE),
 			paused: is_paused()
 		});
+		exit(0);
+	}
+
+	if (method == "wan2_status") {
+		printf("%J\n", wan2_payload());
+		exit(0);
+	}
+
+	if (method == "clients") {
+		printf("%J\n", {
+			ok: true,
+			clients: read_dhcp_clients()
+		});
+		exit(0);
+	}
+
+	if (method == "setup_aux_iface") {
+		let res = run_cmd_capture(`'${SETUP_IFACE_PROG}' 2>/dev/null`);
+		try {
+			printf("%J\n", json(trim(res.output)));
+		}
+		catch (e) {
+			printf("%J\n", {
+				ok: false,
+				code: res.code,
+				error: "创建/同步副线接口失败"
+			});
+		}
+		exit(0);
+	}
+
+	if (method == "wan2_login") {
+		let res = run_cmd_capture(`'${WAN2_PROG}' login >/dev/null 2>&1`);
+		let p = wan2_payload();
+		p.ok = res.code == 0;
+		p.code = res.code;
+		printf("%J\n", p);
+		exit(0);
+	}
+
+	if (method == "wan2_logout") {
+		let res = run_cmd_capture(`'${WAN2_PROG}' logout manual >/dev/null 2>&1`);
+		let p = wan2_payload();
+		p.ok = res.code == 0;
+		p.code = res.code;
+		printf("%J\n", p);
+		exit(0);
+	}
+
+	if (method == "speedtest") {
+		let input = fs.stdin.read("all") || "";
+		let apply_flag = "";
+		try {
+			let args = json(input);
+			if (args && args.apply === true)
+				apply_flag = " --apply";
+		}
+		catch (e) {}
+
+		let res = run_cmd_capture(`'${SPEEDTEST_PROG}'${apply_flag} 2>/dev/null`);
+		try {
+			let parsed = json(trim(res.output));
+			printf("%J\n", parsed);
+		}
+		catch (e) {
+			printf("%J\n", {
+				ok: false,
+				code: res.code,
+				error: "测速脚本返回无效结果"
+			});
+		}
+		exit(0);
+	}
+
+	if (method == "apply_weight") {
+		let input = fs.stdin.read("all") || "";
+		let mod = null;
+		try {
+			let args = json(input);
+			if (args && args.weight_mod != null)
+				mod = +args.weight_mod;
+		}
+		catch (e) {}
+
+		if (mod == null || mod < 2 || mod > 6) {
+			printf("%J\n", {
+				ok: false,
+				error: "权重参数无效（仅支持 2..6）"
+			});
+			exit(0);
+		}
+
+		let res = run_cmd_capture(`'${LB_PROG}' set-weight '${mod}' >/dev/null 2>&1`);
+		let p = wan2_payload();
+		p.ok = res.code == 0;
+		p.code = res.code;
+		printf("%J\n", p);
 		exit(0);
 	}
 
